@@ -5,6 +5,7 @@
 #include "railroad/planner.hpp"
 #include "railroad/state.hpp"
 #include "railroad/timed_astar.hpp"
+#include "railroad/ctap_search.hpp"
 #include <memory>
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
@@ -43,6 +44,41 @@ struct PyTimedAStarModel {
   double terminal_cost(const Handle &s2) { return f_terminal(s2).cast<double>(); }
   double heuristic(const Handle &s2) { return f_heuristic(s2).cast<double>(); }
   double idle_cost(const Handle &s, double t0, double t1) { return f_idle(s, t0, t1).cast<double>(); }
+  void check_interrupt() {
+    if (PyErr_CheckSignals() != 0) throw py::error_already_set();
+  }
+};
+
+// ctap_search's model for planners written in Python (see ctap_search.hpp). A handle is the model's own Python
+// object for a system state; it must have a `state` attribute holding the railroad State. Moves reach Python as an
+// action (the caller's own Action object) or as the float time a wait ends.
+struct PyCtapModel {
+  using Handle = py::object;
+  py::list actions;
+  py::object model;
+  bool has_idle, has_secondary;
+
+  py::object move_arg(const CtapMove &m) const {
+    return m.is_wait() ? py::object(py::float_(m.until)) : py::object(actions[m.action]);
+  }
+  Handle make(const Handle &parent, const CtapMove &m, State &&s) {
+    return model.attr("make")(parent, move_arg(m), py::cast(std::move(s)));
+  }
+  const State &state(const Handle &h) { return h.attr("state").cast<const State &>(); }
+  double step_cost(const Handle &s, const CtapMove &m, const Handle &s2) {
+    return model.attr("step_cost")(s, move_arg(m), s2).cast<double>();
+  }
+  double heuristic(const Handle &s) { return model.attr("heuristic")(s).cast<double>(); }
+  bool is_goal(const Handle &s) { return model.attr("is_goal")(s).cast<bool>(); }
+  double terminal_cost(const Handle &s) { return model.attr("terminal_cost")(s).cast<double>(); }
+  std::size_t key_extra(const Handle &s) { return model.attr("key_extra")(s).cast<std::size_t>(); }
+  std::vector<double> wait_times(const Handle &s) {
+    return model.attr("wait_times")(s).cast<std::vector<double>>();
+  }
+  double idle_cost(const Handle &s, double t0, double t1) {
+    return model.attr("idle_cost")(s, t0, t1).cast<double>();
+  }
+  double secondary(const Handle &s) { return model.attr("secondary")(s).cast<double>(); }
   void check_interrupt() {
     if (PyErr_CheckSignals() != 0) throw py::error_already_set();
   }
@@ -521,6 +557,55 @@ PYBIND11_MODULE(_bindings, m) {
       py::arg("interval_cost") = py::none(), py::arg("terminal_cost") = py::none(),
       py::arg("idle_cost") = py::none(), py::arg("budget") = 20000, py::arg("time_dominance") = true,
       py::arg("seconds_left") = -1.0);
+  m.def(
+      "advance_to", [](const State &s, double u) { return advance_to(s, u); }, py::arg("state"), py::arg("u"),
+      "adv(s, u): fire every pending effect due by u, in time order, then set the clock to u (see ctap_search.hpp).");
+
+  m.def(
+      "advance_trace",
+      [](const State &s, double u) {
+        std::vector<State> trace;
+        State out = advance_to(s, u, &trace);
+        return py::make_tuple(out, trace);
+      },
+      py::arg("state"), py::arg("u"),
+      "Like advance_to, but also returns the states passed through: the state just before the clock moves to each "
+      "new effect time, and the final state. Returns (state, [states]).");
+
+  m.def(
+      "ctap_search",
+      [](py::object root, py::list actions, py::object model, int budget, double epsilon, double seconds_left) {
+        std::vector<Action> acts;
+        acts.reserve(py::len(actions));
+        for (auto a : actions) acts.push_back(a.cast<Action>());
+        PyCtapModel m{actions, model, py::hasattr(model, "idle_cost"), py::hasattr(model, "secondary")};
+        CtapParams params;
+        params.budget = budget;
+        params.epsilon = m.has_secondary ? epsilon : 0.0;
+        params.idle_slack = m.has_idle;
+        params.seconds_left = seconds_left;
+        CtapResult r = ctap_search(root, acts, m, params);
+        py::list plan;
+        for (const auto &mv : r.plan) plan.append(m.move_arg(mv));
+        py::dict out;
+        out["plan"] = plan;
+        out["cost"] = r.cost;
+        out["success"] = r.success;
+        out["timed_out"] = r.timed_out;
+        out["expanded"] = r.expanded;
+        out["generated"] = r.generated;
+        out["pushed"] = r.pushed;
+        return out;
+      },
+      "A* (focal search when epsilon > 0) over system states with waits of a chosen length and a terminal cost at the "
+      "goal (see ctap_search.hpp). `model` provides make(parent, move, state), step_cost(s, move, s2), heuristic(s), "
+      "is_goal(s), terminal_cost(s), key_extra(s) -> int, wait_times(s) -> [float], and optionally "
+      "idle_cost(s, t0, t1) (dominance pays for waiting) and secondary(s) (focal ordering). A move is an Action or "
+      "the float time a wait ends. Returns a dict: plan (moves), cost, success (a terminal node was reached), timed_out, "
+      "expanded, generated, pushed.",
+      py::arg("root"), py::arg("actions"), py::arg("model"), py::arg("budget") = 20000, py::arg("epsilon") = 0.0,
+      py::arg("seconds_left") = -1.0);
+
   m.def("get_usable_actions",
         [](const State &input_state, const std::vector<Action> &all_actions) {
           return get_usable_actions(input_state, all_actions);
