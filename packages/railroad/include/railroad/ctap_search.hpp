@@ -7,7 +7,8 @@
 //
 //   1. Waits of a chosen length (Def 4.3). Besides the applicable actions, a free robot can wait until any
 //      candidate time u: the times of pending effects plus the times the model names (deadlines, the end of the
-//      arrival window). A robot that is not free can only wait until it is (the commitment of Def 6.1).
+//      arrival window), and for zero time when an effect is due now but has not fired (the left limit at the end of
+//      a piece). A robot that is not free can only wait until it is (the commitment of Def 6.1).
 //   2. A terminal cost at the goal (Eq 8.6b). A node where the model's goal holds gets a terminal child that costs
 //      terminal_cost and is not expanded further; the search ends when it pops a terminal node.
 //   3. Focal search. Among the open nodes with f <= (1 + epsilon) * min f, it expands the one with the lowest
@@ -213,19 +214,22 @@ CtapResult ctap_search(typename Model::Handle root, const std::vector<Action> &a
   CtapResult result;
 
   // Copy (c, u) dominates copy (cost, t) of the same key if it is no later and, after paying for the wait between
-  // them, no dearer (Eq 8.12). Across a wait the comparison is strict: a wait's child costs exactly its parent plus
-  // the wait, and must not be pruned by the parent it came from.
-  auto dominates = [&](double c, double u, double cost, double t, const Handle &s) {
+  // them, no dearer (Eq 8.12). For a copy reached by a wait the comparison is strict: a wait's child costs exactly
+  // its parent plus the wait, and must not be pruned by the parent it came from. A copy reached by an action is
+  // pruned on a tie too: a round trip that costs what waiting costs (an objective that does not price requests
+  // during the plan) adds nothing the wait does not.
+  auto dominates = [&](double c, double u, double cost, double t, const Handle &s, bool strict) {
     if (u > t) return false;
     if (u == t) return c <= cost;
     const double wait = params.idle_slack ? model.idle_cost(s, u, t) : 0.0;
-    return c + wait < cost - 1e-9 * std::max(1.0, std::abs(cost));
+    const double slack = 1e-9 * std::max(1.0, std::abs(cost));
+    return strict ? c + wait < cost - slack : c + wait <= cost + slack;
   };
-  auto dominated = [&](const Table &table, const Key &k, double cost, double t, const Handle &s) {
+  auto dominated = [&](const Table &table, const Key &k, double cost, double t, const Handle &s, bool strict) {
     auto it = table.find(k);
     if (it == table.end()) return false;
     for (const auto &[c, u] : it->second) {
-      if (dominates(c, u, cost, t, s)) return true;
+      if (dominates(c, u, cost, t, s, strict)) return true;
     }
     return false;
   };
@@ -278,11 +282,12 @@ CtapResult ctap_search(typename Model::Handle root, const std::vector<Action> &a
     const double g = nodes[parent].g + model.step_cost(nodes[parent].handle, move, h2);
     Key k2 = make_key(*p2, model.key_extra(h2), params.key_per_second);
     const double t = p2->time();
-    if (dominated(closed, k2, g, t, h2) || dominated(reached, k2, g, t, h2)) return;
+    const bool strict = move.is_wait();
+    if (dominated(closed, k2, g, t, h2, strict) || dominated(reached, k2, g, t, h2, strict)) return;
     auto &copies = reached[k2];
     std::vector<std::pair<double, double>> kept;
     for (const auto &[c, u] : copies) {  // drop the copies this one dominates
-      if (!dominates(g, t, c, u, h2)) kept.emplace_back(c, u);
+      if (!dominates(g, t, c, u, h2, true)) kept.emplace_back(c, u);
     }
     kept.emplace_back(g, t);
     copies = std::move(kept);
@@ -306,7 +311,9 @@ CtapResult ctap_search(typename Model::Handle root, const std::vector<Action> &a
     }
     const State &s = *nodes[current].state;
     Key k = make_key(s, model.key_extra(nodes[current].handle), params.key_per_second);
-    if (dominated(closed, k, nodes[current].g, s.time(), nodes[current].handle)) continue;
+    if (dominated(closed, k, nodes[current].g, s.time(), nodes[current].handle, nodes[current].move.is_wait())) {
+      continue;
+    }
     closed[k].emplace_back(nodes[current].g, s.time());
     ++result.expanded;
     if (result.expanded % params.check_interval == 0) {
@@ -346,8 +353,13 @@ CtapResult ctap_search(typename Model::Handle root, const std::vector<Action> &a
     for (const auto &[t, e] : s.upcoming_effects()) times.push_back(t);
     std::sort(times.begin(), times.end());
     times.erase(std::unique(times.begin(), times.end()), times.end());
+    // An effect due now has not fired yet (a state at the very end of a piece, the left limit there): the robot may
+    // act before it, or let it fire with a wait of length zero.
+    const bool due_now = !s.upcoming_effects().empty() && s.upcoming_effects().front().first <= s.time();
     for (double u : times) {
-      if (u > s.time()) add_child(current, CtapMove{-1, u}, advance_to(s, u));
+      if (u > s.time() || (due_now && u == s.upcoming_effects().front().first)) {
+        add_child(current, CtapMove{-1, std::max(u, s.time())}, advance_to(s, std::max(u, s.time())));
+      }
     }
   }
 

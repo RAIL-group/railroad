@@ -128,6 +128,16 @@ def test_wait_until_a_named_time():
     r = ctap_search(Node(start()), [], m)
     assert r["success"] and r["plan"] == [3.0] and r["cost"] == 3.0
 
+def test_an_effect_due_now_can_fire_with_a_wait_of_length_zero():
+    """A state at the very end of a piece: the clock is at 8 and `hot` is due at 8 but has not fired."""
+    (a,) = bake()
+    (s1, _), = transition(start(), a)
+    s = State(8.0, s1.fluents, s1.upcoming_effects)
+    m = Model(lambda st: "hot" in st.fluent_names)
+    r = ctap_search(Node(s), [], m)
+    assert r["success"] and r["plan"] == [8.0] and r["cost"] == 0.0
+
+
 def test_a_committed_robot_can_only_wait_until_it_is_free():
     (a,) = bake()
     s = start().copy()
